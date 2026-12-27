@@ -15,12 +15,13 @@ class Key
 {
     public string Label; public Color Col; public RectangleF R;
     public float Press, Glow; public bool Down; public Color Flash;
+    public float Delay, Amp; // Ripple: press this key to Amp after Delay seconds
 }
 
 class ClickerForm : Form
 {
     static readonly float[] SizeRows = { 20, 16, 12, 8, 5 }; // keys per screen height, matches Settings.Sizes
-    static readonly float[] ShapeRadius = { 0.03f, 0.16f, 0.3f, 1f }; // corner radius / key size, matches Settings.Shapes
+    static readonly float[] ShapeRadius = { 0.03f, 0.16f, 0.3f, 1f }; // corner radius / key size for the rounded-rect entries of Settings.Shapes
     public static readonly string SoundsDir = Path.Combine(Path.GetDirectoryName(typeof(ClickerForm).Assembly.Location), "sounds");
     const string Letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
@@ -43,7 +44,7 @@ class ClickerForm : Form
 
     readonly bool windowed;
     int W, H;
-    Bitmap bgOnly, bgKeys;
+    Bitmap bgOnly, bgKeys, wallCells;
     Color floor;
     FontFamily fam;
     NotifyIcon tray;
@@ -62,6 +63,7 @@ class ClickerForm : Form
 
         tick.Tick += (s, e) => Tick();
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged += (s, e) => { if (!windowed) Place(); };
+        Microsoft.Win32.SystemEvents.UserPreferenceChanged += WallpaperChanged;
 
         var menu = new ContextMenuStrip();
         var open = new ToolStripMenuItem("Settings...", null, (s, e) => OpenSettings());
@@ -150,8 +152,14 @@ class ClickerForm : Form
         SetWindowPos(Handle, insertAfter, rc.L, rc.T, rc.R - rc.L, rc.B - rc.T, 0x10 | 0x40); // NOACTIVATE | SHOWWINDOW
     }
 
+    void WallpaperChanged(object s, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category == Microsoft.Win32.UserPreferenceCategory.Desktop && cfg.Theme == "Wallpaper") { DoLayout(); Invalidate(); }
+    }
+
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        Microsoft.Win32.SystemEvents.UserPreferenceChanged -= WallpaperChanged; // the wallpaper re-apply below would fire it
         audio.Dispose();
         tray.Visible = false; tray.Dispose();
         if (!windowed)
@@ -262,7 +270,7 @@ class ClickerForm : Form
         for (int i = 1; i <= steps; i++)
         {
             int cell = CellAt(a.X + dx * i / steps, a.Y + dy * i / steps);
-            if (cell != hover) { SetHover(cell); if (cell >= 0) { PressKey(keys[cell]); pressed = true; } }
+            if (cell != hover) { SetHover(cell); if (cell >= 0) { PressKey(cell); pressed = true; } }
         }
         if (pressed) PlayClick();
     }
@@ -274,11 +282,26 @@ class ClickerForm : Form
         if (cell >= 0 && cfg.Hold) keys[cell].Down = true;
     }
 
-    void PressKey(Key k)
+    void PressKey(int cell)
     {
+        Key k = keys[cell];
         k.Press = 1;
         if (cfg.Press == "Rainbow glow") { hue += 37; k.Flash = Hsv(hue, 0.6f, 1f); k.Glow = 1; }
         else if (cfg.Press == "White flash") { k.Flash = Color.White; k.Glow = 1; }
+        else if (cfg.Press == "Black flash") { k.Flash = Color.Black; k.Glow = 1; }
+        else if (cfg.Press == "Soft glow") { k.Flash = Lerp(k.Col, Color.White, 0.5f); k.Glow = 0.45f; }
+        else if (cfg.Press == "Ripple")
+        {
+            int c0 = cell % cols, r0 = cell / cols;
+            for (int r = Math.Max(0, r0 - 2); r <= Math.Min(rows - 1, r0 + 2); r++)
+                for (int c = Math.Max(0, c0 - 2); c <= Math.Min(cols - 1, c0 + 2); c++)
+                {
+                    float dist = (float)Math.Sqrt((c - c0) * (c - c0) + (r - r0) * (r - r0));
+                    if (dist == 0 || dist > 2.5f) continue;
+                    Key n = keys[r * cols + c];
+                    n.Delay = dist * 0.045f; n.Amp = 0.6f / dist;
+                }
+        }
         Dirty(k);
     }
 
@@ -296,6 +319,12 @@ class ClickerForm : Form
         PollMouse();
         foreach (var k in keys)
         {
+            if (k.Delay > 0)
+            {
+                k.Delay -= dt;
+                if (k.Delay > 0) continue;
+                k.Press = Math.Max(k.Press, k.Amp);
+            }
             if ((k.Press <= 0 || k.Down) && k.Glow <= 0) continue;
             if (!k.Down) k.Press = Math.Max(0, k.Press - dt * 7);
             k.Glow = Math.Max(0, k.Glow - dt * 1.6f);
@@ -314,14 +343,81 @@ class ClickerForm : Form
 
     Color KeyColor(Random lr, int c, int r)
     {
-        switch (cfg.Theme)
+        switch (wallCells != null ? "Wallpaper" : cfg.Theme)
         {
+            case "Wallpaper": return Color.FromArgb(255, wallCells.GetPixel(c, r)); // edge cells overhang the screen and come back semi-transparent
+            case "Custom color": return cfg.Colors[0];
+            case "Custom gradient": return Gradient(cfg.Colors, (c + r) / (float)Math.Max(1, cols + rows - 2));
+            case "Custom random": return cfg.Colors[lr.Next(cfg.Colors.Count)];
             case "Classic": return Color.FromArgb(236, 236, 242);
             case "Midnight": return Color.FromArgb(50, 54, 70);
             case "Candy": return Hsv(new[] { 330, 285, 190, 45 }[lr.Next(4)], 0.38f, 1f);
             case "Ocean": return Hsv(175 + lr.Next(45), 0.5f, 0.95f);
+            case "Sunset": return Hsv(-40 + r * 80f / rows + lr.Next(10), 0.6f, 1f);
+            case "Forest": return Hsv(75 + lr.Next(70), 0.5f, 0.45f + (float)lr.NextDouble() * 0.35f);
+            case "Neon": return Hsv(lr.Next(6) * 60 + 300, 0.85f, 1f);
+            case "Pastel": return Hsv(lr.Next(360), 0.25f, 1f);
+            case "Mono": return Hsv(0, 0, 0.2f + lr.Next(4) * 0.2f);
+            case "Retro": return lr.Next(5) == 0 ? Color.FromArgb(140, 138, 128) : Color.FromArgb(226, 218, 196); // beige with gray modifiers
             default: return Hsv(c * 9 + r * 14, 0.5f, 1f); // Rainbow: soft diagonal bands
         }
+    }
+
+    static Color Gradient(List<Color> cs, float t)
+    {
+        if (cs.Count == 1) return cs[0];
+        float x = t * (cs.Count - 1);
+        int i = Math.Min((int)x, cs.Count - 2);
+        return Lerp(cs[i], cs[i + 1], x - i);
+    }
+
+    Color FloorColor(string theme)
+    {
+        if (theme.StartsWith("Custom")) return Mul(cfg.Colors[0], 0.25f);
+        switch (theme)
+        {
+            case "Classic": return Color.FromArgb(60, 62, 72);
+            case "Midnight": return Color.FromArgb(10, 10, 16);
+            case "Candy": return Color.FromArgb(70, 40, 80);
+            case "Ocean": return Color.FromArgb(12, 32, 60);
+            case "Sunset": return Color.FromArgb(50, 20, 40);
+            case "Forest": return Color.FromArgb(22, 34, 20);
+            case "Neon": return Color.FromArgb(6, 6, 10);
+            case "Pastel": return Color.FromArgb(200, 196, 210);
+            case "Mono": return Color.FromArgb(18, 18, 18);
+            case "Retro": return Color.FromArgb(84, 78, 68);
+            default: return Color.FromArgb(32, 30, 50);
+        }
+    }
+
+    // The current desktop wallpaper scaled to cover W x H (like Windows "Fill"), or null if there is none.
+    // shortcut: ignores the user's Fit/Tile/Center style and multi-monitor spans, upgrade if keys look misaligned with the wallpaper.
+    Bitmap LoadWallpaper()
+    {
+        string path = PrimaryWallpaperPath();
+        if (!File.Exists(path))
+        {
+            var sb = new StringBuilder(260);
+            SystemParametersInfo(0x73 /*GET*/, 260, sb, 0);
+            path = sb.ToString();
+        }
+        if (!File.Exists(path)) // slideshow / Spotlight: Explorer keeps a copy of what's shown
+            path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Themes\TranscodedWallpaper");
+        try
+        {
+            using (var img = Image.FromFile(path))
+            {
+                var bmp = new Bitmap(W, H, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                float s = Math.Max((float)W / img.Width, (float)H / img.Height);
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.DrawImage(img, (W - img.Width * s) / 2, (H - img.Height * s) / 2, img.Width * s, img.Height * s);
+                }
+                return bmp;
+            }
+        }
+        catch (Exception) { return null; } // missing or unreadable image (GDI+ throws OutOfMemory for bad files): fall back to Rainbow
     }
 
     void DoLayout()
@@ -329,12 +425,21 @@ class ClickerForm : Form
         W = ClientSize.Width; H = ClientSize.Height;
         if (W < 100 || H < 100) return;
         u = H / SizeRows[Math.Max(0, Array.IndexOf(Settings.Sizes, cfg.Size))];
-        string t = cfg.Theme;
-        floor = t == "Classic" ? Color.FromArgb(60, 62, 72) : t == "Midnight" ? Color.FromArgb(10, 10, 16)
-              : t == "Candy" ? Color.FromArgb(70, 40, 80) : t == "Ocean" ? Color.FromArgb(12, 32, 60) : Color.FromArgb(32, 30, 50);
+        floor = FloorColor(cfg.Theme);
         try { fam = new FontFamily(cfg.Font); } catch (ArgumentException) { fam = FontFamily.GenericSansSerif; } // font not installed
         cols = (int)Math.Ceiling(W / u); rows = (int)Math.Ceiling(H / u);
         gx = (W - cols * u) / 2; gy = (H - rows * u) / 2;
+        Bitmap wall = cfg.Theme == "Wallpaper" ? LoadWallpaper() : null;
+        if (wall != null)
+        {
+            // one pixel per key = the wallpaper averaged over that key's cell
+            wallCells = new Bitmap(cols, rows);
+            using (var g = Graphics.FromImage(wallCells))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                g.DrawImage(wall, new RectangleF(0, 0, cols, rows), new RectangleF(gx, gy, cols * u, rows * u), GraphicsUnit.Pixel);
+            }
+        }
         var lr = new Random(1234); // fixed seed: same labels every launch
         keys = new Key[cols * rows];
         hover = -1;
@@ -347,12 +452,15 @@ class ClickerForm : Form
                     Col = KeyColor(lr, c, r),
                     R = new RectangleF(gx + c * u + pad, gy + r * u + pad, u - 2 * pad, u - 2 * pad),
                 };
+        if (wallCells != null) { wallCells.Dispose(); wallCells = null; }
 
         if (bgOnly != null) { bgOnly.Dispose(); bgKeys.Dispose(); }
         bgOnly = new Bitmap(W, H, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
         using (var g = Graphics.FromImage(bgOnly))
-        using (var b = new SolidBrush(floor))
-            g.FillRectangle(b, 0, 0, W, H);
+        {
+            if (wall != null) { g.DrawImage(wall, 0, 0, W, H); wall.Dispose(); floor = Color.FromArgb(150, 0, 0, 0); } // dimmed wallpaper floor
+            using (var b = new SolidBrush(floor)) g.FillRectangle(b, 0, 0, W, H);
+        }
         bgKeys = new Bitmap(bgOnly);
         using (var g = Graphics.FromImage(bgKeys))
         {
@@ -363,28 +471,72 @@ class ClickerForm : Form
 
     void DrawKey(Graphics g, Key k, bool glow)
     {
-        float d = u * 0.13f, rad = u * ShapeRadius[Math.Max(0, Array.IndexOf(Settings.Shapes, cfg.Shape))];
+        bool flat = cfg.Style == "Flat";
+        int si = Array.IndexOf(Settings.Shapes, cfg.Shape);
+        float d = flat ? 0 : u * 0.13f, rad = u * (si >= 0 && si < ShapeRadius.Length ? ShapeRadius[si] : 0);
         Color c = k.Glow > 0 ? Lerp(k.Col, k.Flash, Math.Min(1, k.Glow * 1.3f)) : k.Col;
         RectangleF R = k.R;
         float sink = k.Press;
         if (cfg.Press == "Bounce") { float s = 0.08f * k.Press * R.Width; R = RectangleF.Inflate(R, -s, -s); sink = 0; } // shrink instead of sinking
+        else if (cfg.Press == "Squish") { R = RectangleF.Inflate(R, 0.06f * k.Press * R.Width, 0); R.Y += 0.14f * k.Press * R.Height; R.Height *= 1 - 0.14f * k.Press; sink = 0; } // jelly: wider and flatter, bottom stays put
+        else if (flat) c = Mul(c, 1 - 0.3f * k.Press); // nothing to sink into: darken instead
         if (glow && k.Glow > 0)
-            using (var p = Round(RectangleF.Inflate(R, u * 0.14f * k.Glow, u * 0.14f * k.Glow), rad * 1.5f))
+            using (var p = KeyPath(RectangleF.Inflate(R, u * 0.14f * k.Glow, u * 0.14f * k.Glow), rad * 1.5f))
             using (var b = new SolidBrush(Color.FromArgb((int)(150 * k.Glow), k.Flash))) g.FillPath(b, p);
         var side = new RectangleF(R.X, R.Y + d, R.Width, R.Height - d);
         var top = new RectangleF(R.X, R.Y + sink * d * 0.85f, R.Width, R.Height - d);
-        using (var p = Round(side, rad)) using (var b = new SolidBrush(Mul(c, 0.55f))) g.FillPath(b, p);
-        using (var p = Round(top, rad))
+        if (!flat) using (var p = KeyPath(side, rad)) using (var b = new SolidBrush(Mul(c, 0.55f))) g.FillPath(b, p);
+        using (var p = KeyPath(top, rad))
         {
-            using (var b = new LinearGradientBrush(RectangleF.Inflate(top, 0, 1), Lerp(c, Color.White, 0.35f), c, 90f)) g.FillPath(b, p);
-            using (var pen = new Pen(Mul(c, 0.7f), Math.Max(1, u * 0.025f))) g.DrawPath(pen, p);
+            if (flat) using (var b = new SolidBrush(c)) g.FillPath(b, p);
+            else using (var b = new LinearGradientBrush(RectangleF.Inflate(top, 0, 1), Lerp(c, Color.White, 0.35f), c, 90f)) g.FillPath(b, p);
+            if (cfg.Style == "3D") using (var pen = new Pen(Mul(c, 0.7f), Math.Max(1, u * 0.025f))) g.DrawPath(pen, p);
         }
-        using (var p = Round(RectangleF.Inflate(top, -u * 0.1f, -u * 0.1f), rad * 0.7f))
-        using (var b = new SolidBrush(Color.FromArgb(45, 255, 255, 255))) g.FillPath(b, p);
+        if (!flat)
+            using (var p = KeyPath(RectangleF.Inflate(top, -u * 0.1f, -u * 0.1f), rad * 0.7f))
+            using (var b = new SolidBrush(Color.FromArgb(45, 255, 255, 255))) g.FillPath(b, p);
         if (cfg.Text == "Hidden") return;
         Color fill = cfg.Text == "Black" ? Color.FromArgb(30, 30, 40) : cfg.Text == "Key color" ? Mul(c, 0.45f) : Color.White;
         float stroke = cfg.Text == "White outline" ? u * 0.045f : 0;
-        Outlined(g, k.Label, u * 0.36f * R.Width / k.R.Width, top.X + top.Width / 2, top.Y + top.Height / 2, fill, stroke);
+        float fit = cfg.Shape == "Star" ? 0.6f : cfg.Shape == "Diamond" || cfg.Shape == "Heart" ? 0.75f : 1; // keep the label inside pointy shapes
+        Outlined(g, k.Label, u * 0.36f * fit * R.Width / k.R.Width, top.X + top.Width / 2, top.Y + top.Height / 2, fill, stroke);
+    }
+
+    static readonly float[] StarPts = MakeStar();
+    static float[] MakeStar()
+    {
+        var xy = new float[20];
+        for (int i = 0; i < 10; i++)
+        {
+            double a = (-90 + i * 36) * Math.PI / 180, rr = i % 2 == 0 ? 0.5 : 0.23;
+            xy[2 * i] = (float)(0.5 + rr * Math.Cos(a)); xy[2 * i + 1] = (float)(0.55 + rr * Math.Sin(a));
+        }
+        return xy;
+    }
+
+    GraphicsPath KeyPath(RectangleF r, float rad)
+    {
+        var p = new GraphicsPath();
+        switch (cfg.Shape)
+        {
+            case "Hexagon": p.AddPolygon(Norm(r, 0.25f, 0, 0.75f, 0, 1, 0.5f, 0.75f, 1, 0.25f, 1, 0, 0.5f)); break;
+            case "Octagon": p.AddPolygon(Norm(r, .29f, 0, .71f, 0, 1, .29f, 1, .71f, .71f, 1, .29f, 1, 0, .71f, 0, .29f)); break;
+            case "Diamond": p.AddPolygon(Norm(r, .5f, 0, 1, .5f, .5f, 1, 0, .5f)); break;
+            case "Star": p.AddPolygon(Norm(r, StarPts)); break;
+            case "Heart":
+                p.AddBeziers(Norm(r, .5f, .3f, .5f, 0, 0, 0, 0, .35f, 0, .6f, .35f, .75f, .5f, 1, .65f, .75f, 1, .6f, 1, .35f, 1, 0, .5f, 0, .5f, .3f));
+                p.CloseFigure(); break;
+            default: p.Dispose(); return Round(r, rad);
+        }
+        return p;
+    }
+
+    // Points given as x,y fractions of r.
+    static PointF[] Norm(RectangleF r, params float[] xy)
+    {
+        var pts = new PointF[xy.Length / 2];
+        for (int i = 0; i < pts.Length; i++) pts[i] = new PointF(r.X + xy[2 * i] * r.Width, r.Y + xy[2 * i + 1] * r.Height);
+        return pts;
     }
 
     protected override void OnPaintBackground(PaintEventArgs e) { }
@@ -470,6 +622,38 @@ class ClickerForm : Form
             }
             return Icon.FromHandle(bmp.GetHicon());
         }
+    }
+
+    // Per-monitor wallpaper of the primary monitor (the one whose top-left is 0,0); SPI_GETDESKWALLPAPER only knows one image.
+    static string PrimaryWallpaperPath()
+    {
+        try
+        {
+            var dw = (IDesktopWallpaper)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("C2CF3110-460E-4fc1-B9D0-8A1C0C9CC4BD")));
+            try
+            {
+                for (uint i = 0; i < dw.GetMonitorDevicePathCount(); i++)
+                {
+                    string id = dw.GetMonitorDevicePathAt(i);
+                    RECT r = dw.GetMonitorRECT(id);
+                    if (r.L == 0 && r.T == 0) return dw.GetWallpaper(id);
+                }
+            }
+            finally { Marshal.ReleaseComObject(dw); }
+        }
+        catch (Exception) { } // pre-Windows 8 or COM failure: caller falls back
+        return null;
+    }
+
+    // Only the first methods we call; vtable order must match shobjidl.h.
+    [ComImport, Guid("B92B56A9-8B55-4E14-9A89-0199BBB6F93B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDesktopWallpaper
+    {
+        void SetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitorID, [MarshalAs(UnmanagedType.LPWStr)] string wallpaper);
+        [return: MarshalAs(UnmanagedType.LPWStr)] string GetWallpaper([MarshalAs(UnmanagedType.LPWStr)] string monitorID);
+        [return: MarshalAs(UnmanagedType.LPWStr)] string GetMonitorDevicePathAt(uint index);
+        uint GetMonitorDevicePathCount();
+        RECT GetMonitorRECT([MarshalAs(UnmanagedType.LPWStr)] string monitorID);
     }
 
     // ================= Win32 =================
@@ -605,17 +789,32 @@ class Audio : IDisposable
 // Persisted user settings: %APPDATA%\DesktopKeyboardClicker\settings.txt, one key=value per line.
 class Settings
 {
-    public static readonly string[] Themes = { "Rainbow", "Classic", "Midnight", "Candy", "Ocean" };
+    public static readonly string[] Themes = { "Rainbow", "Classic", "Midnight", "Candy", "Ocean", "Sunset", "Forest", "Neon", "Pastel", "Mono", "Retro", "Wallpaper", "Custom color", "Custom gradient", "Custom random" };
     public static readonly string[] Sizes = { "Tiny", "Small", "Medium", "Large", "Huge" };
-    public static readonly string[] Shapes = { "Square", "Rounded", "Soft", "Circle" };
-    public static readonly string[] Presses = { "Rainbow glow", "White flash", "Sink only", "Bounce" };
+    public static readonly string[] Shapes = { "Square", "Rounded", "Soft", "Circle", "Hexagon", "Octagon", "Diamond", "Star", "Heart" };
+    public static readonly string[] Styles = { "3D", "3D borderless", "Flat" };
+    public static readonly string[] Presses = { "Rainbow glow", "White flash", "Black flash", "Soft glow", "Sink only", "Bounce", "Squish", "Ripple" };
     public static readonly string[] Texts = { "White outline", "Black", "Key color", "Hidden" };
     public static readonly string[] Fonts = { "Segoe UI Black", "Arial Black", "Impact", "Comic Sans MS", "Consolas", "Georgia", "Courier New", "Segoe Print" };
 
     public string Sound = "Cherry MX Blue", Theme = "Rainbow", Size = "Medium", Shape = "Rounded",
                   Press = "Rainbow glow", Text = "White outline", Font = "Segoe UI Black";
+    public string Style = "3D";
+    public List<Color> Colors = new List<Color> { Color.FromArgb(255, 107, 157), Color.FromArgb(107, 197, 255), Color.FromArgb(255, 230, 107) }; // custom themes, never empty
     public int Volume = 75;
     public bool Hold = true;
+
+    // Built-in looks: name, then settings.txt lines. Volume, hold and custom colors are left alone.
+    public static readonly string[] Presets = {
+        "Default|sound=Cherry MX Blue|theme=Rainbow|size=Medium|shape=Rounded|style=3D|press=Rainbow glow|text=White outline|font=Segoe UI Black",
+        "Typewriter|sound=Cherry MX Blue|theme=Retro|size=Medium|shape=Circle|style=3D|press=Sink only|text=Black|font=Courier New",
+        "Neon arcade|sound=Cherry MX Red|theme=Neon|size=Small|shape=Hexagon|style=3D borderless|press=White flash|text=Black|font=Impact",
+        "Cozy thock|sound=Topre|theme=Pastel|size=Large|shape=Soft|style=3D borderless|press=Bounce|text=Key color|font=Comic Sans MS",
+        "Stealth|sound=Cherry MX Black|theme=Midnight|size=Small|shape=Square|style=Flat|press=White flash|text=Key color|font=Consolas",
+        "Candy hearts|sound=EG Crystal Purple|theme=Candy|size=Large|shape=Heart|style=3D borderless|press=Rainbow glow|text=Hidden|font=Segoe UI Black",
+        "Starry ocean|sound=EG Oreo|theme=Ocean|size=Medium|shape=Star|style=Flat|press=Rainbow glow|text=Hidden|font=Segoe UI Black",
+        "Wallpaper mosaic|sound=Cherry MX Brown|theme=Wallpaper|size=Tiny|shape=Square|style=Flat|press=White flash|text=Hidden|font=Segoe UI Black",
+    };
 
     static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DesktopKeyboardClicker");
     static readonly string FilePath = Path.Combine(Dir, "settings.txt");
@@ -624,6 +823,11 @@ class Settings
     {
         string[] lines;
         try { lines = File.ReadAllLines(FilePath); } catch (IOException) { return; }
+        Apply(lines);
+    }
+
+    public void Apply(IEnumerable<string> lines)
+    {
         foreach (string line in lines)
         {
             int eq = line.IndexOf('=');
@@ -635,10 +839,31 @@ class Settings
             else if (k == "theme") Theme = Pick(Themes, v, Theme);
             else if (k == "size") Size = Pick(Sizes, v, Size);
             else if (k == "shape") Shape = Pick(Shapes, v, Shape);
+            else if (k == "style") Style = Pick(Styles, v, Style);
+            else if (k == "colors")
+            {
+                var list = new List<Color>();
+                foreach (string h in v.Split(','))
+                    try { list.Add(ColorTranslator.FromHtml(h.Trim())); } catch (Exception) { } // skip a hand-edited bad entry
+                if (list.Count > 0) Colors = list;
+            }
             else if (k == "press") Press = Pick(Presses, v, Press);
             else if (k == "text") Text = Pick(Texts, v, Text);
             else if (k == "font") Font = v;
             else if (k == "hold") Hold = v != "false";
+        }
+    }
+
+    // Auto start lives in the registry (HKCU Run), not settings.txt, so it always reflects what Windows will do.
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", RunName = "DesktopKeyboardClicker";
+    static string RunCommand { get { return "\"" + Application.ExecutablePath + "\""; } }
+    public static bool StartWithWindows
+    {
+        get { using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && RunCommand.Equals(k.GetValue(RunName)); } // moved exe = off
+        set
+        {
+            using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RunKey))
+                if (value) k.SetValue(RunName, RunCommand); else k.DeleteValue(RunName, false);
         }
     }
 
@@ -650,7 +875,8 @@ class Settings
         {
             Directory.CreateDirectory(Dir);
             File.WriteAllLines(FilePath, new[] {
-                "sound=" + Sound, "volume=" + Volume, "theme=" + Theme, "size=" + Size, "shape=" + Shape,
+                "sound=" + Sound, "volume=" + Volume, "theme=" + Theme, "size=" + Size, "shape=" + Shape, "style=" + Style,
+                "colors=" + string.Join(",", Colors.ConvertAll(c => ColorTranslator.ToHtml(c))),
                 "press=" + Press, "hold=" + (Hold ? "true" : "false"), "text=" + Text, "font=" + Font });
         }
         catch (IOException) { } // settings are a convenience; never crash the wallpaper over them
@@ -662,9 +888,13 @@ class Settings
 class SettingsForm : Form
 {
     readonly TableLayoutPanel grid = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, Dock = DockStyle.Fill };
+    readonly Settings s;
+    readonly Action<bool> changed;
+    string preset = "";
 
     public SettingsForm(Settings s, Icon icon, Action<bool> changed)
     {
+        this.s = s; this.changed = changed;
         Text = "Keyboard Clicker Settings";
         Icon = icon;
         Font = new Font("Segoe UI", 10f);
@@ -673,6 +903,15 @@ class SettingsForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         AutoSize = true; AutoSizeMode = AutoSizeMode.GrowAndShrink;
         Padding = new Padding(12);
+        Controls.Add(grid);
+        Build();
+    }
+
+    // (Re)creates every control from the current settings; a preset changes many at once.
+    void Build()
+    {
+        grid.SuspendLayout();
+        while (grid.Controls.Count > 0) grid.Controls[0].Dispose();
 
         var packs = new List<string> { "Off", "Synth" };
         if (Directory.Exists(ClickerForm.SoundsDir))
@@ -681,21 +920,39 @@ class SettingsForm : Form
         var fonts = new List<string>();
         foreach (string f in Settings.Fonts)
             try { new FontFamily(f).Dispose(); fonts.Add(f); } catch (ArgumentException) { } // list installed fonts only
+        var presetNames = new List<string>();
+        foreach (string p in Settings.Presets) presetNames.Add(p.Split('|')[0]);
 
+        Combo("Preset", presetNames.ToArray(), preset, v =>
+        {
+            preset = v;
+            s.Apply(Settings.Presets[presetNames.IndexOf(v)].Split('|'));
+            changed(true); changed(false);
+            BeginInvoke((Action)Build); // not from inside this combo's own event
+        });
         Combo("Sound", packs.ToArray(), s.Sound, v => { s.Sound = v; changed(true); });
         var vol = new TrackBar { Minimum = 0, Maximum = 100, TickFrequency = 10, LargeChange = 10, Value = s.Volume, Width = Font.Height * 14 };
         vol.MouseUp += (o, e) => { s.Volume = vol.Value; changed(true); }; // apply on release, not on every drag step
         vol.KeyUp += (o, e) => { s.Volume = vol.Value; changed(true); };
         Row("Volume", vol);
         Combo("Theme", Settings.Themes, s.Theme, v => { s.Theme = v; changed(false); });
+        Row("Custom colors", ColorSwatches());
         Combo("Key size", Settings.Sizes, s.Size, v => { s.Size = v; changed(false); });
         Combo("Key shape", Settings.Shapes, s.Shape, v => { s.Shape = v; changed(false); });
+        Combo("Key style", Settings.Styles, s.Style, v => { s.Style = v; changed(false); });
         Combo("Press effect", Settings.Presses, s.Press, v => { s.Press = v; changed(false); });
         var hold = new CheckBox { Text = "Keep key pressed while the mouse is on it", Checked = s.Hold, AutoSize = true };
         hold.CheckedChanged += (o, e) => { s.Hold = hold.Checked; changed(false); };
         Row("", hold);
         Combo("Font", fonts.ToArray(), s.Font, v => { s.Font = v; changed(false); });
         Combo("Text", Settings.Texts, s.Text, v => { s.Text = v; changed(false); });
+        var startup = new CheckBox { Text = "Start automatically with Windows", Checked = Settings.StartWithWindows, AutoSize = true };
+        startup.CheckedChanged += (o, e) =>
+        {
+            try { Settings.StartWithWindows = startup.Checked; }
+            catch (Exception ex) { MessageBox.Show(this, "Could not change auto start: " + ex.Message, Text); }
+        };
+        Row("", startup);
 
         var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 10, 0, 0) };
         var folder = new Button { Text = "Open sounds folder", AutoSize = true };
@@ -706,14 +963,51 @@ class SettingsForm : Form
         grid.Controls.Add(buttons);
         grid.SetColumnSpan(buttons, 2);
         CancelButton = close;
-        Controls.Add(grid);
+        grid.ResumeLayout();
+    }
+
+    // One swatch per custom color (click to change), plus add / remove-last. Used by the Custom themes.
+    Control ColorSwatches()
+    {
+        var flow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0) };
+        int sz = Font.Height + 8;
+        for (int i = 0; i < s.Colors.Count; i++)
+        {
+            int idx = i;
+            var b = new Button { BackColor = s.Colors[i], Size = new Size(sz, sz), FlatStyle = FlatStyle.Flat, AccessibleName = "Custom color " + (i + 1) };
+            b.Click += (o, e) => { Color c; if (PickColor(s.Colors[idx], out c)) { s.Colors[idx] = c; ColorsChanged(); } };
+            flow.Controls.Add(b);
+        }
+        var add = new Button { Text = "+", Size = new Size(sz, sz), AccessibleName = "Add color" };
+        add.Click += (o, e) => { Color c; if (PickColor(s.Colors[s.Colors.Count - 1], out c)) { s.Colors.Add(c); ColorsChanged(); } };
+        var remove = new Button { Text = "\u2212", Size = new Size(sz, sz), Enabled = s.Colors.Count > 1, AccessibleName = "Remove last color" };
+        remove.Click += (o, e) => { s.Colors.RemoveAt(s.Colors.Count - 1); ColorsChanged(); };
+        flow.Controls.Add(add); flow.Controls.Add(remove);
+        return flow;
+    }
+
+    bool PickColor(Color start, out Color picked)
+    {
+        using (var dlg = new ColorDialog { Color = start, FullOpen = true })
+        {
+            bool ok = dlg.ShowDialog(this) == DialogResult.OK;
+            picked = dlg.Color;
+            return ok;
+        }
+    }
+
+    void ColorsChanged()
+    {
+        if (!s.Theme.StartsWith("Custom")) s.Theme = "Custom random"; // editing colors means they want to see them
+        changed(false);
+        BeginInvoke((Action)Build);
     }
 
     void Combo(string label, string[] items, string current, Action<string> set)
     {
         var cb = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = Font.Height * 14 };
         cb.Items.AddRange(items);
-        if (Array.IndexOf(items, current) < 0) cb.Items.Add(current); // e.g. a pack folder that was removed
+        if (current != "" && Array.IndexOf(items, current) < 0) cb.Items.Add(current); // e.g. a pack folder that was removed
         cb.SelectedItem = current;
         cb.SelectedIndexChanged += (o, e) => set((string)cb.SelectedItem);
         Row(label, cb);

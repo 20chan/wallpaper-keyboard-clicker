@@ -1,10 +1,17 @@
-Sound packs in this folder (Cherry MX Blue, Cherry MX Brown, Topre, EG Oreo, EG Crystal Purple)
+Sound packs in this folder (Cherry MX Blue, Brown, Red, Black, Topre, EG Oreo, EG Crystal Purple)
 are short clips cut from the built-in Mechvibes sound packs:
 
     Keyboard sounds from Mechvibes (https://mechvibes.com)
     Recorded by Hai Nguyen. Licensed CC BY 4.0: https://creativecommons.org/licenses/by/4.0/
     Source: https://github.com/hainguyents13/mechvibes/tree/main/soundpacks/keyboard
     Changes: sliced to single key-down clips, downmixed to mono, resampled to 44.1 kHz, normalized.
+
+Dampened Red, Dampened Brown and Dampened Topre are further adaptations of the Cherry MX Red,
+Cherry MX Brown and Topre clips above (same credit and license): low-pass filtered, softened attack,
+lowered volume.
+
+Bubble pop, Water drop, Wood block, Soft tap and Raindrop are synthesized from scratch for this
+project (no recordings) and are covered by the project's own license.
 
 Add your own pack: make a new folder here and drop 16-bit PCM .wav files into it.
 It shows up under Sound the next time you open the settings window.
